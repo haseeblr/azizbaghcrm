@@ -675,9 +675,12 @@
       if (!swReg) return;
       if (Notification.permission === 'denied') { state.push = { status: 'denied', endpoint: null }; return; }
       const sub = await swReg.pushManager.getSubscription().catch(() => null);
-      const on = !!sub && Notification.permission === 'granted';
+      let on = !!sub && Notification.permission === 'granted';
+      // "On" only counts if the server holds this phone too (e.g. not before push_reminders.sql is run).
+      if (on && state.session && myFlatmateId()) {
+        try { await store.pushSubscribe(state.session, sub.toJSON()); } catch (e) { on = false; }
+      }
       state.push = { status: on ? 'on' : 'off', endpoint: on ? sub.endpoint : null };
-      if (on && state.session && myFlatmateId()) store.pushSubscribe(state.session, sub.toJSON()).catch(() => {});
     }
     function showsReminderCard() {
       const fid = myFlatmateId();
