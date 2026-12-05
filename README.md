@@ -9,6 +9,7 @@ The project is designed for a shared flat where cleaning responsibilities rotate
 
 **Cleaning**
 - 🧹 Who's on duty now, "Mark as cleaned", and a WhatsApp reminder
+- 🔔 Phone notifications for whoever is on cleaning duty (installable app, see below)
 - 🔁 Swap a turn, or mark yourself away
 - 📸 Optional before/after photos
 - 📅 Schedule and 📜 history with a per-person count
@@ -107,6 +108,55 @@ From the Admin tab, administrators can run everything without code or SQL:
 Anyone can mark themselves away from their own turn: the next person covers, and they do the turn straight after as their makeup. Admins can do this for anyone. A past turn counts as done even if nobody marked it.
 
 Only admin accounts have passwords. Flatmates sign in with their username alone, so anyone who knows a username can sign in as that flatmate. Making someone an admin requires setting a password for them.
+
+## 🔔 Cleaning Reminders (phone notifications)
+
+Whoever is on **cleaning** duty gets a notification on their phone. The kitchen rota never sends any. Times are India time:
+
+| When | Who | Says |
+| --- | --- | --- |
+| 8 PM, the evening before a turn | the person on that turn | 🧹 You're on cleaning from tomorrow (+ dates and tasks) |
+| 9 AM, first day | the person on duty | 🧹 Your cleaning turn starts today (+ tasks) |
+| 9 AM, last day | the person on duty | ⏰ Last day of your cleaning turn |
+| 8 PM, last day | the person on duty | ⏰ Cleaning not marked yet |
+
+Reminders stop as soon as the turn is marked as cleaned. Swaps and "I'm away" are followed, so the person covering gets the reminders. Each reminder is sent once. A newer one replaces the older one on the phone.
+
+### One-time setup
+
+1. In the Supabase SQL editor, run `push_reminders.sql`.
+2. In Netlify, go to **Site configuration → Environment variables** and add these four (scope: Functions):
+
+   | Name | Value |
+   | --- | --- |
+   | `SUPABASE_URL` | same as `SUPABASE_URL` in `index.html` |
+   | `SUPABASE_SERVICE_ROLE_KEY` | Supabase → Project Settings → API → `service_role` secret |
+   | `VAPID_PUBLIC_KEY` | must equal `VAPID_PUBLIC_KEY` in `index.html` |
+   | `VAPID_PRIVATE_KEY` | the private half of that key pair (keep it secret) |
+
+   Optional: `VAPID_SUBJECT` (defaults to the site URL) and `REMINDER_TZ` (defaults to `Asia/Kolkata`).
+3. Deploy (merge to `main`). Netlify picks up `netlify/functions/` on its own, with no build step and no npm packages.
+
+To make a new key pair, run this and put both halves in Netlify, and the public half in `index.html`. Everyone then has to turn reminders off and on again.
+
+```bash
+node -e "const k=require('crypto').generateKeyPairSync('ec',{namedCurve:'prime256v1'}).privateKey.export({format:'jwk'});console.log('VAPID_PUBLIC_KEY='+Buffer.concat([Buffer.from([4]),Buffer.from(k.x,'base64url'),Buffer.from(k.y,'base64url')]).toString('base64url')+'\nVAPID_PRIVATE_KEY='+k.d)"
+```
+
+### Each flatmate, once per phone
+
+- **iPhone** (iOS 16.4 or newer): open the site in **Safari**, then tap **Share → Add to Home Screen**. Open Ghar from the home screen and **log in again**, because the home-screen app keeps its own login. On Home, tap **Turn on**, then **Send test**.
+- **Android**: open the site in Chrome, tap **Turn on** on Home, then **Send test**. Installing it with **Add to Home screen** is optional.
+
+Logging out stops that phone's reminders. To check what was sent, open Netlify → **Logs → Functions → cleaning-reminders**.
+
+### Files
+
+- `sw.js`: service worker. It only shows notifications and opens the app; it caches nothing, so updates are live straight away.
+- `manifest.webmanifest`, `icons/`: make the site installable to the home screen.
+- `netlify/functions/cleaning-reminders.mjs`: runs at 9 AM and 8 PM India time (`30 3,14 * * *` UTC).
+- `netlify/functions/push-test.mjs`: the **Send test** button.
+- `netlify/lib/`: reminder rules, plus Web Push built on Node's `crypto`. Run the tests with `node --test netlify/`.
 
 ## 💾 Local Mode
 
