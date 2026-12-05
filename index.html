@@ -6,6 +6,11 @@
     <meta name="robots" content="noindex, nofollow">
     <title>Ghar</title>
     <meta name="theme-color" content="#f5f6f8">
+    <link rel="manifest" href="manifest.webmanifest">
+    <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-title" content="Ghar">
     <script>(function(){try{var t=localStorage.getItem('f6_theme')||(window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light');document.documentElement.dataset.theme=t;var m=document.querySelector('meta[name="theme-color"]');if(m)m.setAttribute('content',t==='dark'?'#0d0e12':'#f5f6f8');}catch(e){}})();</script>
     <link rel="icon"
           href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='0.9em' font-size='90'>🏠</text></svg>">
@@ -136,6 +141,13 @@
         .hero-name { font-family: 'Bricolage Grotesque', 'Inter', sans-serif; font-size: 27px; font-weight: 700; letter-spacing: -0.02em; line-height: 1.15; }
         .hero-sub { font-size: 14px; color: var(--ink-3); margin-top: 3px; }
         .hero-actions { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 22px; }
+
+        /* ============ cleaning reminders card ============ */
+        .remind-card { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; padding: 16px 20px; }
+        .remind-ic { flex: none; width: 40px; height: 40px; border-radius: 12px; background: var(--accent-soft); display: grid; place-items: center; font-size: 20px; }
+        .remind-title { font-weight: 700; font-size: 14px; color: var(--ink); }
+        .remind-sub { font-size: 13px; color: var(--ink-3); margin-top: 2px; line-height: 1.45; }
+        .remind-actions { display: flex; gap: 8px; flex-wrap: wrap; }
 
         /* ============ buttons ============ */
         .btn { padding: 11px 18px; border-radius: 11px; border: 1px solid var(--border); background: var(--surface); color: var(--ink-2); font-weight: 600; font-size: 14px; cursor: pointer; transition: background .15s, border-color .15s, box-shadow .15s, transform .06s; }
@@ -302,7 +314,9 @@
        ============================================================ */
     const SUPABASE_URL = 'https://vzapxytiwsmxwswddyqp.supabase.co';           // e.g. https://abcdefgh.supabase.co
     const SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InZ6YXB4eXRpd3NteHdzd2RkeXFwIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODM2Njg4NTksImV4cCI6MjA5OTI0NDg1OX0._Q9R61KnkErPSXyUMwTMhgLCQdae7O_HT79NmSA8TM4';  // the long "anon public" key
-    
+    // Public half of the push key pair. The private half lives only in Netlify's env vars (README).
+    const VAPID_PUBLIC_KEY = 'BEjeJblGklf-A17e6tfwrdrorUTVL9teyLtTD0a09LBOvB90sW7yLKreXIjQLbVFg5rOFsBDnKRSWKwS_gGAOLk';
+
     const ROTATION_START = '2026-07-11';
     const DEFAULT_TASKS = '🗑️ Empty bins, 🚮 Take out garbage, 🧹 Sweep hall, 🧽 Mop hall, 🪣 Clean entrance';
     const DEFAULT_FLATMATES = [
@@ -608,6 +622,12 @@
         const { error } = await this.client.rpc('admin_update_flatmate', { p_token: token, p_id: id, p_name: patch.name ?? null, p_in_rotation: patch.in_rotation ?? null, p_in_kitchen: patch.in_kitchen ?? null, p_archived: patch.archived ?? null });
         if (error) throw error;
       }
+      /* ---- cleaning reminders (push_reminders.sql) ---- */
+      async pushSubscribe(token, sub) {
+        const { error } = await this.client.rpc('push_subscribe', { p_token: token, p_endpoint: sub.endpoint, p_p256dh: sub.keys.p256dh, p_auth: sub.keys.auth });
+        if (error) throw error;
+      }
+      async pushUnsubscribe(token, endpoint) { const { error } = await this.client.rpc('push_unsubscribe', { p_token: token, p_endpoint: endpoint }); if (error) throw error; }
       onChange(cb) {
         this.client.channel('db-changes')
           .on('postgres_changes', { event: '*', schema: 'public' }, () => cb())
@@ -631,8 +651,38 @@
       startDayConfirm: null, // pending new start weekday (0-6) awaiting confirm
       lightbox: null, // data URL of photo being viewed full-screen
       changePassOpen: false, // voluntary change-password modal
+      push: { status: 'hidden', endpoint: null }, // cleaning reminders on THIS device
     };
     let store = null;
+
+    /* ================= cleaning reminders (push) =================
+       Cleaning duty only, never kitchen. The server (netlify/functions/cleaning-reminders.mjs)
+       decides when to send. This part only subscribes this phone for the logged-in flatmate.
+       status: hidden | needs-install | denied | off | busy | on */
+    const IS_IOS = /iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+    const IS_STANDALONE = (window.matchMedia && matchMedia('(display-mode: standalone)').matches) || navigator.standalone === true;
+    let swReg = null;
+    function pushCapable() { return 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window; }
+    function b64uBytes(s) { const b = atob((s + '='.repeat((4 - s.length % 4) % 4)).replace(/-/g, '+').replace(/_/g, '/')); return Uint8Array.from(b, c => c.charCodeAt(0)); }
+    async function initPush() {
+      if (!VAPID_PUBLIC_KEY || !(store instanceof SupaStore)) return; // demo mode: nothing to send from
+      if (!pushCapable()) { state.push.status = IS_IOS && !IS_STANDALONE ? 'needs-install' : 'hidden'; return; }
+      try { swReg = await navigator.serviceWorker.register('sw.js'); } catch (e) { return; }
+      await syncPush();
+    }
+    // Reads this device's subscription and re-binds it to whoever is logged in now.
+    async function syncPush() {
+      if (!swReg) return;
+      if (Notification.permission === 'denied') { state.push = { status: 'denied', endpoint: null }; return; }
+      const sub = await swReg.pushManager.getSubscription().catch(() => null);
+      const on = !!sub && Notification.permission === 'granted';
+      state.push = { status: on ? 'on' : 'off', endpoint: on ? sub.endpoint : null };
+      if (on && state.session && myFlatmateId()) store.pushSubscribe(state.session, sub.toJSON()).catch(() => {});
+    }
+    function showsReminderCard() {
+      const fid = myFlatmateId();
+      return state.push.status !== 'hidden' && !!fid && cleaningMates().some(f => f.id === fid);
+    }
 
     function appName() { return state.settings.app_name || 'Ghar'; }
     function periodDays() { const n = parseInt(state.settings.period_days); return (n >= 1 && n <= 60) ? n : 7; }
@@ -1085,7 +1135,59 @@
         setTimeout(() => document.documentElement.classList.remove('theming'), 350);
         render();
       },
-      'logout': () => { if (state.session) store.logoutSession(state.session); state.user = null; state.session = null; localStorage.removeItem('f6_token'); localStorage.removeItem('f6_session'); state.tab = 'dashboard'; render(); },
+      'push-on': () => {
+        // Ask for permission first and synchronously: iOS only allows it straight from the tap.
+        const asked = Notification.requestPermission();
+        state.push.status = 'busy'; render();
+        (async () => {
+          try {
+            if (await asked !== 'granted') {
+              state.push.status = Notification.permission === 'denied' ? 'denied' : 'off';
+              return toast('Notifications were not allowed');
+            }
+            const reg = swReg || await navigator.serviceWorker.ready;
+            const opts = { userVisibleOnly: true, applicationServerKey: b64uBytes(VAPID_PUBLIC_KEY) };
+            let sub = await reg.pushManager.getSubscription();
+            if (!sub) {
+              try { sub = await reg.pushManager.subscribe(opts); }
+              catch (e) { const old = await reg.pushManager.getSubscription(); if (!old) throw e; await old.unsubscribe(); sub = await reg.pushManager.subscribe(opts); }
+            }
+            await store.pushSubscribe(state.session, sub.toJSON());
+            state.push = { status: 'on', endpoint: sub.endpoint };
+            toast('Cleaning reminders on ✓');
+          } catch (e) {
+            state.push.status = 'off';
+            toast(/push_subscribe/.test(e.message || '') ? 'Reminders are not set up on the server yet' : 'Could not turn on reminders: ' + (e.message || e));
+          } finally { render(); }
+        })();
+      },
+      'push-off': async () => {
+        const endpoint = state.push.endpoint;
+        state.push.status = 'busy'; render();
+        try {
+          const sub = swReg && await swReg.pushManager.getSubscription();
+          if (sub) await sub.unsubscribe();
+          if (endpoint) await store.pushUnsubscribe(state.session, endpoint).catch(() => {});
+          state.push = { status: 'off', endpoint: null };
+          toast('Cleaning reminders off');
+        } catch (e) { state.push.status = 'on'; toast('Could not turn off reminders'); }
+        render();
+      },
+      'push-test': async (el) => {
+        el.disabled = true;
+        try {
+          const res = await fetch('/.netlify/functions/push-test', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: state.session, endpoint: state.push.endpoint }) });
+          const out = await res.json().catch(() => ({}));
+          toast(res.ok ? 'Test sent — it should pop up in a few seconds' : (out.error || 'Test failed (' + res.status + ')'));
+        } catch (e) { toast('Test failed: ' + (e.message || e)); }
+        el.disabled = false;
+      },
+      'logout': () => {
+        // This phone stops getting this flatmate's reminders once they log out.
+        // Unsubscribe first: it needs the session that logoutSession deletes.
+        const tok = state.session, ep = state.push.endpoint;
+        if (tok) Promise.resolve(ep && store.pushUnsubscribe(tok, ep)).catch(() => {}).then(() => store.logoutSession(tok));
+        state.push.endpoint = null; state.user = null; state.session = null; localStorage.removeItem('f6_token'); localStorage.removeItem('f6_session'); state.tab = 'dashboard'; render(); },
       'go-schedule': (el, e) => { e.preventDefault(); state.tab = 'schedule'; render(); },
       'toggle-pass': (el) => {
         const inp = document.getElementById(el.dataset.target);
@@ -1508,6 +1610,7 @@
           state.tab = 'dashboard';
           render();
           if (!state.user.must_change) toast('Welcome, ' + meName() + '!');
+          syncPush().then(render, () => {});
         } catch (err) { toast(err.message || 'Login failed'); }
       }
       /* forced / voluntary password change */
@@ -1746,6 +1849,34 @@
         </div>`;
     }
 
+    // Cleaning reminders for this phone. Shown only to flatmates who are on the cleaning rota.
+    function renderReminderCard() {
+      if (!showsReminderCard()) return '';
+      const app = esc(appName());
+      const card = (icon, title, sub, actions) => `
+      <div class="card shadow remind-card">
+        <div class="remind-ic" aria-hidden="true">${icon}</div>
+        <div style="flex:1;min-width:180px;">
+          <div class="remind-title">${title}</div>
+          <div class="remind-sub">${sub}</div>
+        </div>
+        ${actions ? `<div class="remind-actions">${actions}</div>` : ''}
+      </div>`;
+      switch (state.push.status) {
+        case 'on': return card('🔔', 'Cleaning reminders are on',
+          'This phone gets a nudge the evening before your turn, on day one, and on the last day if it isn\'t marked cleaned.',
+          '<button class="btn sm" data-action="push-test">Send test</button><button class="btn sm ghost" data-action="push-off">Turn off</button>');
+        case 'busy': return card('🔔', 'Cleaning reminders', 'One moment…', '<button class="btn sm primary" disabled>Working…</button>');
+        case 'denied': return card('🔕', 'Notifications are blocked',
+          `Allow notifications for ${app} in your phone's settings, then open ${app} again.`, '');
+        case 'needs-install': return card('📲', 'Get cleaning reminders on this iPhone',
+          `Tap <strong>Share</strong> → <strong>Add to Home Screen</strong>. Open ${app} from your home screen, log in there, and turn reminders on.`, '');
+        default: return card('🔔', 'Remind me when it\'s my cleaning turn',
+          'The evening before, on day one, and on the last day if it isn\'t marked. Cleaning only, not kitchen.',
+          '<button class="btn sm primary" data-action="push-on">Turn on</button>');
+      }
+    }
+
     function renderDashboard() {
       const idx = currentTurnIndex();
       const cur = state.turns[idx];
@@ -1756,8 +1887,10 @@
       const canAct = canManageTurn(cur);
       const pendingSwap = cur.swap && cur.swap.status === 'pending';
       const dl = daysLeft(cur);
+      // Setup prompts go on top so they're seen; once reminders are on, the status sits below.
+      const remindFirst = ['off', 'busy', 'needs-install'].includes(state.push.status);
 
-      let html = '';
+      let html = remindFirst ? renderReminderCard() : '';
 
       html += `
       <div class="card shadow hero" style="--pc:${a.color};">
@@ -1806,6 +1939,8 @@
         </div>
         ${renderPhotos(cur, canAct)}
       </div>`;
+
+      if (!remindFirst) html += renderReminderCard();
 
       // Kitchen at a glance — the home screen covers BOTH duties, not just cleaning.
       if (canSeeKitchen() && state.kitchenReady) {
@@ -2513,6 +2648,7 @@
       localStorage.removeItem('f6_session'); // old insecure session id, no longer used
       state.ready = true;
       render();
+      initPush().then(render, () => {});
       setInterval(render, 10 * 60 * 1000);
     })();
 
